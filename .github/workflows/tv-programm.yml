@@ -1,0 +1,157 @@
+name: TV-Programm laden
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  epg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Programm herunterladen und umwandeln
+        run: |
+          python3 - <<'PY'
+          import gzip, io, json, os, re, sys, urllib.request
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+
+          BER = ZoneInfo("Europe/Berlin")
+          SOURCES = [
+              "https://epgshare01.online/epgshare01/epg_ripper_DE1.xml.gz",
+              "https://www.open-epg.com/files/germany.xml.gz",
+              "https://epg.pw/xmltv/epg_DE.xml.gz",
+          ]
+          NICE = {
+              "daserste": "Das Erste", "zdf": "ZDF", "rtl": "RTL", "sat1": "SAT.1", "prosieben": "ProSieben",
+              "vox": "VOX", "kabeleins": "kabel eins", "rtlzwei": "RTLZWEI", "rtl2": "RTLZWEI", "superrtl": "Super RTL",
+              "toggoplus": "Toggo plus", "3sat": "3sat", "arte": "arte", "zdfneo": "ZDFneo", "zdfinfo": "ZDFinfo",
+              "one": "ONE", "tagesschau24": "tagesschau24", "phoenix": "phoenix", "kika": "KiKA",
+              "brfernsehen": "BR", "hrfernsehen": "hr", "mdrfernsehen": "MDR", "ndrfernsehen": "NDR",
+              "rbbfernsehen": "rbb", "srfernsehen": "SR", "swrfernsehen": "SWR", "wdrfernsehen": "WDR",
+              "nitro": "NITRO", "rtlnitro": "NITRO", "dmax": "DMAX", "tele5": "TELE 5", "sixx": "sixx",
+              "prosiebenmaxx": "ProSieben MAXX", "sat1gold": "SAT.1 Gold", "kabeleinsdoku": "kabel eins Doku",
+              "comedycentral": "Comedy Central", "ntv": "n-tv", "welt": "WELT", "weltdrama": "WELT Drama",
+              "sport1": "SPORT1", "eurosport1": "Eurosport 1", "eurosport": "Eurosport 1", "servustv": "ServusTV",
+              "servustvdeutschland": "ServusTV", "rtlup": "RTLup", "disneychannel": "Disney Channel",
+              "deluxemusic": "Deluxe Music", "n24doku": "N24 Doku", "bibeltv": "Bibel TV",
+          }
+          ORDER = list(dict.fromkeys(NICE.values()))
+
+          def norm(s):
+              s = (s or "").lower().replace("ä", "a").replace("ö", "o").replace("ü", "u")
+              s = re.sub(r"\.(de|at|ch)$", "", s.strip())
+              s = re.sub(r"[^a-z0-9]", "", s)
+              s = re.sub(r"(hd|uhd|sd)$", "", s)
+              return s
+
+          def key_for(cid, names):
+              for cand in [*names, cid]:
+                  k = norm(cand)
+                  if k in NICE: return k
+                  if k in ("br", "hr", "mdr", "ndr", "rbb", "sr", "swr", "wdr"): return k + "fernsehen"
+                  for pre in ("wdr", "ndr", "mdr", "swr", "rbb"):
+                      if k.startswith(pre): return pre + "fernsehen"
+                  for pre in ("br", "hr", "sr"):
+                      if k.startswith(pre + "fernsehen"): return pre + "fernsehen"
+              return None
+
+          def ts(s):
+              s = (s or "").strip()
+              try: return datetime.strptime(s, "%Y%m%d%H%M%S %z")
+              except ValueError:
+                  try: return datetime.strptime(s[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+                  except ValueError: return None
+
+          def load(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "watchlist-epg/1.0"})
+              raw = urllib.request.urlopen(req, timeout=180).read()
+              if raw[:2] == b"\x1f\x8b": raw = gzip.decompress(raw)
+              return raw
+
+          today = datetime.now(BER).date()
+          wanted = {(today + timedelta(days=i)).isoformat() for i in range(-1, 7)}
+          result = None
+          for url in SOURCES:
+              try:
+                  raw = load(url)
+              except Exception as e:
+                  print("Quelle nicht erreichbar:", url, e); continue
+              chan_key, chan_name, progs = {}, {}, {}
+              for ev, el in ET.iterparse(io.BytesIO(raw), events=("end",)):
+                  if el.tag == "channel":
+                      names = [d.text for d in el.findall("display-name") if d.text]
+                      k = key_for(el.get("id", ""), names)
+                      chan_name[el.get("id")] = names[0] if names else el.get("id")
+                      if k: chan_key[el.get("id")] = k
+                      el.clear()
+                  elif el.tag == "programme":
+                      cid = el.get("channel")
+                      st, en = ts(el.get("start")), ts(el.get("stop"))
+                      if st and en:
+                          d = st.astimezone(BER).date().isoformat()
+                          if d in wanted:
+                              t = el.findtext("title") or ""
+                              sub = el.findtext("sub-title") or ""
+                              desc = (el.findtext("desc") or "").strip()
+                              cats = [c.text for c in el.findall("category") if c.text]
+                              icon = el.find("icon")
+                              ep = el.findtext("episode-num[@system='onscreen']") or ""
+                              progs.setdefault(cid, []).append({
+                                  "d": d, "s": int(st.timestamp()), "e": int(en.timestamp()), "t": t[:120],
+                                  "st": (sub or ep)[:120], "c": ", ".join(cats[:2])[:60],
+                                  "i": icon.get("src") if icon is not None and (icon.get("src") or "").startswith("https") else "",
+                                  "x": desc[:280],
+                              })
+                      el.clear()
+              best = {}
+              for cid, k in chan_key.items():
+                  n = len(progs.get(cid, []))
+                  if n and (k not in best or n > best[k][1]): best[k] = (cid, n)
+              picked = {NICE[k]: cid for k, (cid, n) in best.items()}
+              if len(picked) < 8:
+                  top = sorted(progs.items(), key=lambda kv: -len(kv[1]))[:40]
+                  picked = {chan_name.get(cid, cid): cid for cid, _ in top}
+              n_today = sum(1 for cid in picked.values() for p in progs.get(cid, []) if p["d"] == today.isoformat())
+              print(url, "-> Sender:", len(picked), "Sendungen heute:", n_today)
+              print("Gefundene Sender:", ", ".join(sorted(picked)))
+              if n_today >= 50:
+                  result = (url, picked, progs); break
+          if not result:
+              print("Keine brauchbare Quelle gefunden."); sys.exit(1)
+
+          url, picked, progs = result
+          names = sorted(picked, key=lambda n: ORDER.index(n) if n in ORDER else 999)
+          os.makedirs("tv", exist_ok=True)
+          for f in os.listdir("tv"):
+              if f.endswith(".json"): os.remove(os.path.join("tv", f))
+          days = []
+          for d in sorted(wanted):
+              items = []
+              for n in names:
+                  for p in progs.get(picked[n], []):
+                      if p["d"] == d:
+                          q = {k: v for k, v in p.items() if v and k != "d"}
+                          q["ch"] = n
+                          items.append(q)
+              if items:
+                  items.sort(key=lambda p: (p["s"], names.index(p["ch"])))
+                  with open(f"tv/{d}.json", "w", encoding="utf-8") as fh:
+                      json.dump({"date": d, "channels": names, "items": items}, fh, ensure_ascii=False, separators=(",", ":"))
+                  days.append(d)
+          with open("tv/index.json", "w", encoding="utf-8") as fh:
+              json.dump({"updated": datetime.now(BER).isoformat(timespec="minutes"), "days": days, "channels": names, "source": url}, fh, ensure_ascii=False)
+          print("Fertig:", days)
+          PY
+      - name: Speichern
+        run: |
+          git config user.name "tv-bot"
+          git config user.email "tv-bot@users.noreply.github.com"
+          git add tv
+          git diff --cached --quiet || git commit -m "TV-Programm aktualisiert"
+          git push
