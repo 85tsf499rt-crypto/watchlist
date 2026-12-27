@@ -1,0 +1,246 @@
+name: Blattwerk-Liste
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repo-daten
+  cancel-in-progress: false
+
+jobs:
+  blattwerk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Blattwerk-Podcast lesen
+        env:
+          ONLEIHE_HOST: hessen.onleihe.de
+        run: |
+          cat > /tmp/blattwerk.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Blattwerk-Liste: liest den öffentlichen Podcast-Feed von "Blattwerk – Fantasy Buch Podcast",
+          erkennt die besprochenen Bücher, ergänzt Cover/Seiten über Google Books und prüft die Onleihe Hessen.
+          Schreibt blattwerk.json für die Bücher-App."""
+          import json, os, re, sys, time, unicodedata, urllib.request, urllib.parse
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timezone
+          from email.utils import parsedate_to_datetime
+
+          UA = {'User-Agent': 'Mozilla/5.0 (buecher-app; github actions)'}
+          OUT = os.environ.get('BW_OUT', 'blattwerk.json')
+          HOST = os.environ.get('ONLEIHE_HOST', 'hessen.onleihe.de')
+
+          def get(url, data=None, headers=None, timeout=25):
+              h = dict(UA); h.update(headers or {})
+              req = urllib.request.Request(url, data=data, headers=h)
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read()
+
+          def getj(url, **kw):
+              return json.loads(get(url, **kw).decode('utf-8'))
+
+          def norm(s):
+              s = unicodedata.normalize('NFD', str(s or '').lower())
+              s = ''.join(c for c in s if unicodedata.category(c) != 'Mn')
+              s = re.split(r'[:–—]| - ', re.sub(r'\(.*?\)', '', s))[0]
+              return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9ß ]', ' ', s)).strip()
+
+          # ---------- 1. Feed finden ----------
+          def find_feed():
+              if os.environ.get('BW_FEED_FILE'):
+                  return None
+              if os.environ.get('BW_FEED'):
+                  return os.environ['BW_FEED']
+              for term in ['Blattwerk Fantasy Buch Podcast', 'Blattwerk Fantasy']:
+                  try:
+                      d = getj('https://itunes.apple.com/search?' + urllib.parse.urlencode({'term': term, 'media': 'podcast', 'country': 'DE', 'limit': 10}))
+                      for r in d.get('results', []):
+                          if 'blattwerk' in (r.get('collectionName') or '').lower() and r.get('feedUrl'):
+                              print('Feed:', r['feedUrl'])
+                              return r['feedUrl']
+                  except Exception as e:
+                      print('iTunes-Suche fehlgeschlagen:', e)
+              return None
+
+          def read_feed(url):
+              raw = open(os.environ['BW_FEED_FILE'], 'rb').read() if os.environ.get('BW_FEED_FILE') else get(url)
+              root = ET.fromstring(raw)
+              eps = []
+              for it in root.iter('item'):
+                  t = (it.findtext('title') or '').strip()
+                  pd = it.findtext('pubDate') or ''
+                  try: date = parsedate_to_datetime(pd).strftime('%Y-%m-%d')
+                  except Exception: date = ''
+                  desc = re.sub(r'<[^>]+>', ' ', it.findtext('description') or '')
+                  link = it.findtext('link') or ''
+                  eps.append({'title': t, 'date': date, 'desc': re.sub(r'\s+', ' ', desc).strip()[:600], 'link': link})
+              return eps
+
+          # ---------- 2. Buch aus Folgentitel ----------
+          SKIP = re.compile(r'\b(trailer|special|q ?& ?a|jahresrück|rückblick|top ?\d+|flop|neuerscheinungen|wrap ?up|vorstellung|intro)\b', re.I)
+          def parse_episode(t):
+              m = re.match(r'^(.*?)\s+Buch-?review\s*[|:–-]\s*(.*)$', t, re.I)
+              if m:
+                  book, rest = m.group(1).strip(), m.group(2).strip()
+                  am = re.match(r"^(.+?)(?:’|'|`)s?\s", rest + ' ')
+                  author = am.group(1).strip() if am else ''
+                  return {'title': book, 'author_hint': author, 'kind': 'review'}
+              m = re.match(r'^(.*?)\s*[|:–-]\s*(?:Abschnitt|Teil|Part)\s*\d+.*?(?:Read-?along|Buddy ?read)?', t, re.I)
+              if m and re.search(r'read-?along|abschnitt', t, re.I):
+                  return {'title': m.group(1).strip(), 'author_hint': '', 'kind': 'readalong'}
+              if SKIP.search(t):
+                  return None
+              m = re.match(r'^(.*?)\s*[|]\s*(.*)$', t)
+              if m:
+                  return {'title': m.group(1).strip(), 'author_hint': '', 'kind': 'other'}
+              return None
+
+          def author_variants(a):
+              a = a.strip()
+              if not a: return []
+              v = [a]
+              if a.endswith('s'): v.append(a[:-1])       # "George R. R. Martins" -> "Martin"
+              return v
+
+          # ---------- 3. Google Books ----------
+          def gb_lookup(title, hint):
+              cands = [title] + ([title.split(' - ')[0]] if ' - ' in title else []) + ([title.split(' - ')[1]] if ' - ' in title else [])
+              best = None
+              for t in cands:
+                  for a in (author_variants(hint) or ['']):
+                      q = f'intitle:"{t}"' + (f' inauthor:{a.split()[-1]}' if a else '')
+                      try:
+                          d = getj('https://www.googleapis.com/books/v1/volumes?' + urllib.parse.urlencode({'q': q, 'maxResults': 10, 'printType': 'books'}))
+                      except Exception as e:
+                          print('  Google Books Fehler:', e); time.sleep(2); continue
+                      for v in d.get('items', []):
+                          i = v.get('volumeInfo', {})
+                          nt = norm(i.get('title'))
+                          if not nt or not (nt.startswith(norm(t)) or norm(t).startswith(nt)): continue
+                          score = (3 if i.get('language') == 'de' else 0) + (2 if i.get('imageLinks') else 0) + (1 if i.get('pageCount') else 0) + (2 if a else 0)
+                          if not best or score > best[0]: best = (score, v)
+                      if best and best[0] >= 5: break
+                      time.sleep(0.4)
+                  if best and best[0] >= 5: break
+              if not best: return None
+              v = best[1]; i = v['volumeInfo']; img = i.get('imageLinks', {})
+              ids = i.get('industryIdentifiers', [])
+              isbn = next((x['identifier'] for x in ids if x.get('type') == 'ISBN_13'), next((x['identifier'] for x in ids), ''))
+              return {
+                  'id': v['id'], 'title': i.get('title', ''), 'authors': i.get('authors', []),
+                  'cover': (img.get('thumbnail') or img.get('smallThumbnail') or '').replace('http:', 'https:').replace('&edge=curl', ''),
+                  'pages': i.get('pageCount', 0), 'desc': re.sub(r'<[^>]+>', '', i.get('description', ''))[:1500],
+                  'cats': i.get('categories', []), 'year': (i.get('publishedDate') or '')[:4], 'isbn': isbn, 'lang': i.get('language', ''),
+              }
+
+          # ---------- 4. Onleihe Hessen ----------
+          OL = {'tok': None, 'id': None, 'off': False, 'keys_logged': False}
+          def onleihe_auth():
+              if OL['tok']: return True
+              try:
+                  dom = getj('https://api.onleihe.de/management/v1/auth/domains?host='+HOST, headers={'Accept': 'application/json'})
+                  OL['id'] = dom[0]['onleiheId']
+                  r = getj('https://api.onleihe.de/user-application/v1/auth/login', data=json.dumps({'onleiheId': OL['id'], 'tos': True}).encode(),
+                           headers={'Accept': 'application/json', 'Content-Type': 'application/json', 'Origin': 'https://'+HOST})
+                  OL['tok'] = r['accessToken']; return True
+              except Exception as e:
+                  print('Onleihe nicht erreichbar:', e); OL['off'] = True; return False
+
+          def find_avail(o, depth=0):
+              if not isinstance(o, dict) or depth > 4: return None
+              for k, v in o.items():
+                  if re.search(r'avail|lendable', k, re.I) and isinstance(v, bool): return v
+                  if re.search(r'avail', k, re.I) and isinstance(v, (int, float)) and not isinstance(v, bool): return v > 0
+              for v in o.values():
+                  if isinstance(v, dict):
+                      r = find_avail(v, depth + 1)
+                      if r is not None: return r
+                  if isinstance(v, list):
+                      for x in v[:3]:
+                          r = find_avail(x, depth + 1)
+                          if r is not None: return r
+              return None
+
+          def onleihe_check(title, author):
+              if OL['off'] or not onleihe_auth(): return None
+              body = {'from': 0, 'size': 12, 'userLanguage': 'de_DE', 'query': [{'query': title, 'fields': [], 'isExact': False, 'operator': 'AND'}]}
+              try:
+                  d = getj(f"https://api.onleihe.de/ui/v1/onleihe/{OL['id']}/search", data=json.dumps(body).encode(),
+                           headers={'Accept': 'application/json', 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + OL['tok'], 'Origin': 'https://'+HOST})
+              except Exception as e:
+                  print('  Onleihe-Suche Fehler:', e); return None
+              lst = d.get('content') or d.get('items') or d.get('results') or []
+              if lst and not OL['keys_logged']:
+                  OL['keys_logged'] = True
+                  print('  Onleihe-Felder:', sorted(lst[0].keys()), sorted((lst[0].get('product') or {}).keys())[:40])
+              t = norm(title); a = norm(author).split(' ')[-1] if author else ''
+              for e in lst:
+                  p = e.get('product') or e
+                  pt = norm(p.get('title'))
+                  au = json.dumps(p.get('authors') or '', ensure_ascii=False).lower()
+                  if pt and (pt.startswith(t) or t.startswith(pt)) and (not a or a in au):
+                      return {'found': True, 'available': find_avail(e), 'type': p.get('mediaType', '')}
+              return {'found': False}
+
+          # ---------- Ablauf ----------
+          def main():
+              old = {}
+              try:
+                  for x in json.load(open(OUT)).get('items', []): old[norm(x['title'])] = x
+              except Exception: pass
+              url = find_feed()
+              if not url and not os.environ.get('BW_FEED_FILE'):
+                  print('Kein Feed gefunden – alte Liste bleibt.'); return 0
+              eps = read_feed(url)
+              print(len(eps), 'Folgen im Feed')
+              books = {}
+              for ep in eps:
+                  p = parse_episode(ep['title'])
+                  if not p or len(p['title']) < 2: continue
+                  k = norm(p['title'])
+                  if k in books:
+                      b = books[k]; b['episodes'] += 1
+                      if ep['date'] and ep['date'] > b['date']: b['date'] = ep['date']; b['episode'] = ep['title']
+                      continue
+                  books[k] = {'title': p['title'], 'author': p['author_hint'], 'kind': p['kind'], 'date': ep['date'], 'episode': ep['title'], 'link': ep['link'], 'episodes': 1}
+              items = []
+              for k, b in books.items():
+                  prev = old.get(k)
+                  gb = prev.get('gb') if prev and prev.get('gb') else None
+                  if not gb and not os.environ.get('BW_OFFLINE'):
+                      gb = gb_lookup(b['title'], b['author'])
+                  if b['kind'] == 'other' and not gb:
+                      continue  # unklarer Titel ohne Buchtreffer: weglassen
+                  if gb:
+                      if gb.get('authors'): b['author'] = gb['authors'][0]
+                      if b['kind'] == 'other': b['kind'] = 'review'
+                  b['gb'] = gb
+                  b['onleihe'] = None if os.environ.get('BW_OFFLINE') else onleihe_check(gb['title'] if gb else b['title'], b['author'])
+                  items.append(b)
+                  print(f"  {b['date']}  {b['title']}  ({b['author'] or '?'})  Onleihe: {b['onleihe']}")
+              items.sort(key=lambda x: x['date'] or '', reverse=True)
+              out = {'updated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'source': 'Blattwerk – Fantasy Buch Podcast', 'feed': url or '', 'items': items}
+              if not items and old:
+                  print('Keine Bücher erkannt – alte Liste bleibt.'); return 0
+              json.dump(out, open(OUT, 'w'), ensure_ascii=False, indent=1)
+              print('geschrieben:', OUT, len(items), 'Bücher')
+              return 0
+
+          if __name__ == '__main__':
+              sys.exit(main())
+          PYEOF
+          python3 /tmp/blattwerk.py
+      - name: Speichern
+        run: |
+          git config user.name "Blattwerk-Automatik"
+          git config user.email "actions@users.noreply.github.com"
+          git add blattwerk.json
+          if git diff --cached --quiet; then echo "Keine Änderungen"; exit 0; fi
+          git commit -m "Blattwerk-Liste aktualisiert"
+          git pull --rebase
+          git push
