@@ -8,24 +8,21 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: repo-daten
-  cancel-in-progress: false
-
 jobs:
   blattwerk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Blattwerk-Podcast lesen
+      - name: Blattwerk-Podcast und Bestseller laden
         env:
           ONLEIHE_HOST: hessen.onleihe.de
         run: |
           cat > /tmp/blattwerk.py <<'PYEOF'
           #!/usr/bin/env python3
-          """Blattwerk-Liste: liest den öffentlichen Podcast-Feed von "Blattwerk – Fantasy Buch Podcast",
-          erkennt die besprochenen Bücher, ergänzt Cover/Seiten über Google Books und prüft die Onleihe Hessen.
-          Schreibt blattwerk.json für die Bücher-App."""
+          """Buch-Daten für die Bücher-App:
+          1. blattwerk.json – liest den öffentlichen Podcast-Feed "Blattwerk – Fantasy Buch Podcast", erkennt die
+             besprochenen Bücher, ergänzt Cover über Apple Books / Google Books und prüft die Onleihe.
+          2. buecher-katalog.json – Bestseller aus Apple Books Deutschland je Genre als Grundlage für Empfehlungen."""
           import json, os, re, sys, time, unicodedata, urllib.request, urllib.parse
           import xml.etree.ElementTree as ET
           from datetime import datetime, timezone
@@ -107,7 +104,29 @@ jobs:
               if a.endswith('s'): v.append(a[:-1])       # "George R. R. Martins" -> "Martin"
               return v
 
-          # ---------- 3. Google Books ----------
+          # ---------- 3a. Apple Books ----------
+          def it_lookup(title, hint):
+              cands = [title] + ([title.split(' - ')[0]] if ' - ' in title else [])
+              for t in cands:
+                  for a in (author_variants(hint) or ['']):
+                      term = (t + ' ' + (a.split()[-1] if a else '')).strip()
+                      try:
+                          d = getj('https://itunes.apple.com/search?' + urllib.parse.urlencode({'term': term, 'country': 'DE', 'media': 'ebook', 'lang': 'de_de', 'limit': 15}))
+                      except Exception as e:
+                          print('  Apple-Suche Fehler:', e); time.sleep(2); continue
+                      for r in d.get('results', []):
+                          nt = norm(r.get('trackName'))
+                          if nt and (nt.startswith(norm(t)) or norm(t).startswith(nt)):
+                              return {
+                                  'id': 'it:%s' % r['trackId'], 'title': r.get('trackName', ''), 'authors': [r.get('artistName', '')] if r.get('artistName') else [],
+                                  'cover': re.sub(r'/\d+x\d+(bb)?\.(jpg|png)$', r'/600x900bb.\2', r.get('artworkUrl100', '')),
+                                  'pages': 0, 'desc': re.sub(r'<[^>]+>', ' ', r.get('description', ''))[:1500], 'cats': r.get('genres', []),
+                                  'year': (r.get('releaseDate') or '')[:4], 'isbn': '', 'lang': 'de',
+                              }
+                      time.sleep(0.5)
+              return None
+
+          # ---------- 3b. Google Books (ohne Schlüssel oft im Limit) ----------
           def gb_lookup(title, hint):
               cands = [title] + ([title.split(' - ')[0]] if ' - ' in title else []) + ([title.split(' - ')[1]] if ' - ' in title else [])
               best = None
@@ -213,7 +232,7 @@ jobs:
                   prev = old.get(k)
                   gb = prev.get('gb') if prev and prev.get('gb') else None
                   if not gb and not os.environ.get('BW_OFFLINE'):
-                      gb = gb_lookup(b['title'], b['author'])
+                      gb = it_lookup(b['title'], b['author']) or gb_lookup(b['title'], b['author'])
                   if b['kind'] == 'other' and not gb:
                       continue  # unklarer Titel ohne Buchtreffer: weglassen
                   if gb:
@@ -231,16 +250,74 @@ jobs:
               print('geschrieben:', OUT, len(items), 'Bücher')
               return 0
 
+          # ---------- Bestseller-Katalog ----------
+          KAT_OUT = os.environ.get('KAT_OUT', 'buecher-katalog.json')
+          # Apple-Books-Genres (IDs werden ausprobiert; jedes Buch wird zusätzlich über seine eigene Kategorie eingeordnet)
+          GENRE_IDS = [None, 9020, 10019, 10044, 9031, 9032, 9002, 9003, 9008, 9015, 11165, 9026, 9012]
+          def charts():
+              items = {}
+              for chart in ('toppaidebooks', 'topfreeebooks'):
+                  for gid in GENRE_IDS:
+                      url = 'https://itunes.apple.com/de/rss/%s/limit=100%s/json' % (chart, '/genre=%d' % gid if gid else '')
+                      try:
+                          d = getj(url)
+                      except Exception as e:
+                          print('  Chart fehlgeschlagen', chart, gid, e); continue
+                      ents = d.get('feed', {}).get('entry', [])
+                      if isinstance(ents, dict): ents = [ents]
+                      print('  Chart', chart, gid or 'alle', len(ents))
+                      for rank, e in enumerate(ents, 1):
+                          try:
+                              tid = e['id']['attributes']['im:id']
+                          except Exception:
+                              continue
+                          imgs = e.get('im:image') or []
+                          img = imgs[-1]['label'] if imgs else ''
+                          img = re.sub(r'/\d+x\d+(bb)?\.(jpg|png)$', r'/600x900bb.\2', img)
+                          it = items.get(tid)
+                          r = rank + (25 if chart == 'topfreeebooks' else 0)
+                          if it:
+                              it['rank'] = min(it['rank'], r); continue
+                          items[tid] = {
+                              'id': 'it:' + tid, 'title': (e.get('im:name') or {}).get('label', ''), 'author': (e.get('im:artist') or {}).get('label', ''),
+                              'cover': img, 'genre': ((e.get('category') or {}).get('attributes') or {}).get('label', ''), 'rank': r,
+                              'free': chart == 'topfreeebooks', 'year': ((e.get('im:releaseDate') or {}).get('label', '') or '')[:4],
+                              'desc': re.sub(r'<[^>]+>', ' ', (e.get('summary') or {}).get('label', ''))[:600],
+                          }
+                      time.sleep(0.4)
+              ids = list(items.keys())
+              for i in range(0, len(ids), 150):
+                  try:
+                      d = getj('https://itunes.apple.com/lookup?' + urllib.parse.urlencode({'id': ','.join(ids[i:i + 150]), 'country': 'DE', 'lang': 'de_de'}))
+                      for r in d.get('results', []):
+                          it = items.get(str(r.get('trackId')))
+                          if not it: continue
+                          it['rating'] = r.get('averageUserRating', 0); it['votes'] = r.get('userRatingCount', 0)
+                          it['cats'] = r.get('genres', [])
+                          if not it['desc']: it['desc'] = re.sub(r'<[^>]+>', ' ', r.get('description', ''))[:600]
+                  except Exception as e:
+                      print('  Lookup Fehler:', e)
+                  time.sleep(0.5)
+              out = [x for x in items.values() if x['title'] and x['author']]
+              out.sort(key=lambda x: x['rank'])
+              print('Katalog:', len(out), 'Bücher')
+              if out:
+                  json.dump({'updated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'source': 'Apple Books Charts Deutschland', 'items': out}, open(KAT_OUT, 'w'), ensure_ascii=False, indent=0)
+
           if __name__ == '__main__':
-              sys.exit(main())
+              rc = main()
+              if not os.environ.get('BW_OFFLINE'):
+                  try: charts()
+                  except Exception as e: print('Katalog fehlgeschlagen:', e)
+              sys.exit(rc)
           PYEOF
           python3 /tmp/blattwerk.py
       - name: Speichern
         run: |
-          git config user.name "Blattwerk-Automatik"
+          git config user.name "Buch-Automatik"
           git config user.email "actions@users.noreply.github.com"
-          git add blattwerk.json
+          for f in blattwerk.json buecher-katalog.json; do [ -f "$f" ] && git add "$f"; done
           if git diff --cached --quiet; then echo "Keine Änderungen"; exit 0; fi
-          git commit -m "Blattwerk-Liste aktualisiert"
+          git commit -m "Buch-Daten aktualisiert"
           git pull --rebase
           git push
