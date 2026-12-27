@@ -1,0 +1,89 @@
+{
+ "updated": "2026-12-27T22:37:22Z",
+ "source": "Blattwerk – Fantasy Buch Podcast",
+ "feed": "https://anchor.fm/s/fea27408/podcast/rss",
+ "items": [
+  {
+   "title": "The Sword of Kaigen",
+   "author": "",
+   "kind": "readalong",
+   "date": "2026-04-08",
+   "episode": "The Sword of Kaigen | Abschnitt 3 | Read-along",
+   "link": "https://podcasters.spotify.com/pod/show/blattwerk/episodes/The-Sword-of-Kaigen--Abschnitt-3--Read-along-e3hba64",
+   "episodes": 3,
+   "gb": null,
+   "onleihe": {
+    "found": true,
+    "available": false,
+    "type": "E_BOOK"
+   }
+  },
+  {
+   "title": "Fourth Wing - Flammengeküsst",
+   "author": "Rebecca Yarros",
+   "kind": "review",
+   "date": "2026-01-28",
+   "episode": "Fourth Wing - Flammengeküsst Buchreview | Rebecca Yarros’ Bestseller Romantasy-Reihe",
+   "link": "https://podcasters.spotify.com/pod/show/blattwerk/episodes/Fourth-Wing---Flammengeksst-Buchreview--Rebecca-Yarros-Bestseller-Romantasy-Reihe-e3e3ot6",
+   "episodes": 1,
+   "gb": null,
+   "onleihe": {
+    "found": false
+   }
+  },
+  {
+   "title": "Das Lied von Eis und Feuer - Game of Thrones",
+   "author": "George R. R. Martins",
+   "kind": "review",
+   "date": "2026-01-14",
+   "episode": "Das Lied von Eis und Feuer - Game of Thrones Buchreview | George R. R. Martins’ düstere Fantasy-Saga",
+   "link": "https://podcasters.spotify.com/pod/show/blattwerk/episodes/Das-Lied-von-Eis-und-Feuer---Game-of-Thrones-Buchreview--George-R--R--Martins-dstere-Fantasy-Saga-e3ddeq5",
+   "episodes": 1,
+   "gb": null,
+   "onleihe": {
+    "found": false
+   }
+  },
+  {
+   "title": "Der Herr der Ringe",
+   "author": "J.R.R. Tolkiens",
+   "kind": "review",
+   "date": "2025-11-19",
+   "episode": "Der Herr der Ringe Buchreview | J.R.R. Tolkiens’ Grundstein der modernen Fantasy",
+   "link": "https://podcasters.spotify.com/pod/show/blattwerk/episodes/Der-Herr-der-Ringe-Buchreview--J-R-R--Tolkiens-Grundstein-der-modernen-Fantasy-e3av451",
+   "episodes": 1,
+   "gb": null,
+   "onleihe": {
+    "found": false
+   }
+  },
+  {
+   "title": "Der Name des Windes",
+   "author": "Patrick Rothfuss",
+   "kind": "review",
+   "date": "2025-10-29",
+   "episode": "Der Name des Windes Buchreview | Patrick Rothfuss’ epische High Fantasy Saga",
+   "link": "https://podcasters.spotify.com/pod/show/blattwerk/episodes/Der-Name-des-Windes-Buchreview--Patrick-Rothfuss-epische-High-Fantasy-Saga-e39vt0p",
+   "episodes": 1,
+   "gb": null,
+   "onleihe": {
+    "found": true,
+    "available": false,
+    "type": "E_BOOK"
+   }
+  },
+  {
+   "title": "Red Rising",
+   "author": "",
+   "kind": "review",
+   "date": "2025-09-24",
+   "episode": "Red Rising Buchreview | Pierce Browns dystopischer Sci-Fi Bestseller",
+   "link": "https://podcasters.spotify.com/pod/show/blattwerk/episodes/Red-Rising-Buchreview--Pierce-Browns-dystopischer-Sci-Fi-Bestseller-e38eiaa",
+   "episodes": 1,
+   "gb": null,
+   "onleihe": {
+    "found": false
+   }
+  }
+ ]
+}
