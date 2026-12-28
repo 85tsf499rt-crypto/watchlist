@@ -256,7 +256,7 @@ jobs:
           GENRE_IDS = [None, 9020, 10019, 10044, 9031, 9032, 9002, 9003, 9008, 9015, 11165, 9026, 9012]
           def charts():
               items = {}
-              for chart in ('toppaidebooks', 'topfreeebooks'):
+              for chart in ('toppaidebooks', 'topfreeebooks', 'newpaidebooks', 'newfreeebooks'):
                   for gid in GENRE_IDS:
                       url = 'https://itunes.apple.com/de/rss/%s/limit=100%s/json' % (chart, '/genre=%d' % gid if gid else '')
                       try:
@@ -275,13 +275,14 @@ jobs:
                           img = imgs[-1]['label'] if imgs else ''
                           img = re.sub(r'/\d+x\d+(bb)?\.(jpg|png)$', r'/600x900bb.\2', img)
                           it = items.get(tid)
-                          r = rank + (25 if chart == 'topfreeebooks' else 0)
+                          r = rank + (25 if chart == 'topfreeebooks' else 40 if chart.startswith('new') else 0)
                           if it:
                               it['rank'] = min(it['rank'], r); continue
                           items[tid] = {
                               'id': 'it:' + tid, 'title': (e.get('im:name') or {}).get('label', ''), 'author': (e.get('im:artist') or {}).get('label', ''),
                               'cover': img, 'genre': ((e.get('category') or {}).get('attributes') or {}).get('label', ''), 'rank': r,
-                              'free': chart == 'topfreeebooks', 'year': ((e.get('im:releaseDate') or {}).get('label', '') or '')[:4],
+                              'free': 'free' in chart, 'year': ((e.get('im:releaseDate') or {}).get('label', '') or '')[:4],
+                              'released': ((e.get('im:releaseDate') or {}).get('label', '') or '')[:10],
                               'desc': re.sub(r'<[^>]+>', ' ', (e.get('summary') or {}).get('label', ''))[:600],
                           }
                       time.sleep(0.4)
@@ -293,16 +294,35 @@ jobs:
                           it = items.get(str(r.get('trackId')))
                           if not it: continue
                           it['rating'] = r.get('averageUserRating', 0); it['votes'] = r.get('userRatingCount', 0)
+                          if isinstance(r.get('price'), (int, float)): it['price'] = float(r['price'])
                           it['cats'] = r.get('genres', [])
+                          if r.get('releaseDate'): it['released'] = r['releaseDate'][:10]; it['year'] = r['releaseDate'][:4]
                           if not it['desc']: it['desc'] = re.sub(r'<[^>]+>', ' ', r.get('description', ''))[:600]
                   except Exception as e:
                       print('  Lookup Fehler:', e)
                   time.sleep(0.5)
               out = [x for x in items.values() if x['title'] and x['author']]
               out.sort(key=lambda x: x['rank'])
+              # Preisverlauf: so werden Aktionspreise erkannt (eBook-Preise sind in Deutschland gebunden, also bei Thalia meist gleich)
+              hist = {}
+              try: hist = json.load(open(KAT_OUT)).get('preise', {})
+              except Exception: pass
+              today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+              for x in out:
+                  p = x.get('price')
+                  if p is None: continue
+                  h = hist.get(x['id']) or {'max': p, 'min': p, 'since': today}
+                  h['max'] = max(h.get('max', p), p); h['min'] = min(h.get('min', p), p); h['last'] = p; h['seen'] = today
+                  hist[x['id']] = h
+                  if p == 0: x['deal'] = {'free': True, 'was': h['max'] if h['max'] > 0 else None}
+                  elif h['max'] >= p * 1.4 and h['max'] - p >= 2: x['deal'] = {'price': p, 'was': h['max']}
+                  elif p <= 2.99 and not x.get('free'): x['deal'] = {'price': p, 'cheap': True}
+              cutoff = (datetime.now(timezone.utc).timestamp() - 90 * 86400)
+              hist = {k: v for k, v in hist.items() if datetime.strptime(v.get('seen', today), '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp() >= cutoff}
+              print('Angebote:', sum(1 for x in out if x.get('deal')))
               print('Katalog:', len(out), 'Bücher')
               if out:
-                  json.dump({'updated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'source': 'Apple Books Charts Deutschland', 'items': out}, open(KAT_OUT, 'w'), ensure_ascii=False, indent=0)
+                  json.dump({'updated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'source': 'Apple Books Charts Deutschland', 'items': out, 'preise': hist}, open(KAT_OUT, 'w'), ensure_ascii=False, indent=0)
 
           if __name__ == '__main__':
               rc = main()
